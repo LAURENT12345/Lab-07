@@ -1,0 +1,16 @@
+public  abstract class User {
+	private String userID;
+	private String username;
+	private String userPassword;
+	private String userRegisterTime;
+	private String userRole;
+
+	public User(String userID, String username, String userPassword, String userRegisterTime, String userRole) {
+		this.userID = userID;
+		this.userName = username;
+		this.userPassword = userPassword;
+		this.userRegisterTime = userRegisterTime;
+		this.userRole = userRole;
+}
+
+
