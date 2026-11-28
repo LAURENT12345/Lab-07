@@ -1,0 +1,971 @@
+From 70241e030e0c93cf231ef47028e241221575580e Mon Sep 17 00:00:00 2001
+From: Person 3 <noreply@example.com>
+Date: Sat, 28 Nov 2026 03:29:14 +0000
+Subject: [PATCH] Person 3: Main, IOInterface menus, input validation, user
+ manual
+
+- Main + IOInterface (login/register, admin menu, customer menu, paging, validation)
+- userManual_MASTIU24011.pdf
+- temporary ProductOperation/OrderOperation/DataStore (to be replaced by Person 2)
+- move users/products/orders.txt into data/ (code reads data/users.txt)
+- CustomerOperation.getCustomerList: fix swapped currentPage/totalPages arguments
+---
+ CustomerOperation.java            |   2 +-
+ DataStore.java                    |  74 ++++++
+ IOInterface.java                  | 404 ++++++++++++++++++++++++++++++
+ Main.java                         |  19 +-
+ OrderOperation.java               | 144 +++++++++++
+ ProductOperation.java             | 126 ++++++++++
+ orders.txt => data/orders.txt     |   0
+ products.txt => data/products.txt |   0
+ users.txt => data/users.txt       |   0
+ userManual_MASTIU24011.pdf        | 105 ++++++++
+ 10 files changed, 867 insertions(+), 7 deletions(-)
+ create mode 100644 DataStore.java
+ create mode 100644 IOInterface.java
+ create mode 100644 OrderOperation.java
+ create mode 100644 ProductOperation.java
+ rename orders.txt => data/orders.txt (100%)
+ rename products.txt => data/products.txt (100%)
+ rename users.txt => data/users.txt (100%)
+ create mode 100644 userManual_MASTIU24011.pdf
+
+diff --git a/CustomerOperation.java b/CustomerOperation.java
+index 014014a..87a775a 100644
+--- a/CustomerOperation.java
++++ b/CustomerOperation.java
+@@ -216,7 +216,7 @@ public class CustomerOperation {
+             pagedCustomers.add(customerList.get(i));
+         }
+ 
+-        return new CustomerListResult(pagedCustomers, totalPage, pageNumber);
++        return new CustomerListResult(pagedCustomers, pageNumber, totalPage);
+     }
+ 
+     /**
+diff --git a/DataStore.java b/DataStore.java
+new file mode 100644
+index 0000000..9db94a4
+--- /dev/null
++++ b/DataStore.java
+@@ -0,0 +1,74 @@
++import java.io.IOException;
++import java.io.UncheckedIOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.time.LocalDateTime;
++import java.time.format.DateTimeFormatter;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/** Small helper for the text files in the data folder (one JSON-like object per line). */
++public final class DataStore {
++    public static final Path DATA_DIR = Paths.get("data");
++    public static final Path USERS = DATA_DIR.resolve("users.txt");
++    public static final Path PRODUCTS = DATA_DIR.resolve("products.txt");
++    public static final Path ORDERS = DATA_DIR.resolve("orders.txt");
++
++    private static final DateTimeFormatter TIME_FORMAT =
++            DateTimeFormatter.ofPattern("dd-MM-yyyy_HH:mm:ss");
++    private static final Pattern FIELD =
++            Pattern.compile("\"([^\"]+)\"\\s*:\\s*(?:\"([^\"]*)\"|([^,}\\s]+))");
++
++    private DataStore() { }
++
++    public static String now() {
++        return LocalDateTime.now().format(TIME_FORMAT);
++    }
++
++    public static String format(LocalDateTime time) {
++        return time.format(TIME_FORMAT);
++    }
++
++    /** Returns the non-empty lines of a file, or an empty list if the file does not exist. */
++    public static List<String> readLines(Path file) {
++        if (!Files.exists(file)) {
++            return new ArrayList<>();
++        }
++        try {
++            List<String> result = new ArrayList<>();
++            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
++                if (!line.trim().isEmpty()) {
++                    result.add(line.trim());
++                }
++            }
++            return result;
++        } catch (IOException e) {
++            throw new UncheckedIOException("Cannot read " + file, e);
++        }
++    }
++
++    public static void writeLines(Path file, List<String> lines) {
++        try {
++            Files.createDirectories(file.toAbsolutePath().getParent());
++            Files.write(file, lines, StandardCharsets.UTF_8);
++        } catch (IOException e) {
++            throw new UncheckedIOException("Cannot write " + file, e);
++        }
++    }
++
++    /** Reads the "key":"value" or "key":number pairs of one line. */
++    public static Map<String, String> parse(String line) {
++        Map<String, String> map = new HashMap<>();
++        Matcher m = FIELD.matcher(line);
++        while (m.find()) {
++            map.put(m.group(1), m.group(2) != null ? m.group(2) : m.group(3));
++        }
++        return map;
++    }
++}
+diff --git a/IOInterface.java b/IOInterface.java
+new file mode 100644
+index 0000000..9d4a33e
+--- /dev/null
++++ b/IOInterface.java
+@@ -0,0 +1,404 @@
++import java.util.List;
++import java.util.Scanner;
++import java.util.function.IntFunction;
++import java.util.function.Predicate;
++
++/** All console input and output of the program, plus the menu flow of every role. */
++public class IOInterface {
++    private static final IOInterface INSTANCE = new IOInterface();
++
++    private final Scanner scanner = new Scanner(System.in);
++    private final UserOperation userOps = UserOperation.getInstance();
++    private final CustomerOperation customerOps = CustomerOperation.getInstance();
++    private final ProductOperation productOps = ProductOperation.getInstance();
++    private final OrderOperation orderOps = OrderOperation.getInstance();
++    private static final int PAGE_SIZE = 10;
++    private User currentUser;
++
++    /** Thrown when standard input ends (for example Ctrl+D), so the program can stop cleanly. */
++    public static class InputClosedException extends RuntimeException {
++        public InputClosedException() {
++            super("Input stream closed");
++        }
++    }
++
++    /** One page of a list, converted from the *ListResult classes of the operations. */
++    private static final class Page<T> {
++        final List<T> items;
++        final int page;
++        final int total;
++
++        Page(List<T> items, int page, int total) {
++            this.items = items;
++            this.page = page;
++            this.total = total;
++        }
++    }
++
++    private static Page<Product> page(ProductListResult r) {
++        return new Page<>(r.getProducts(), r.getCurrentPage(), r.getTotalPages());
++    }
++
++    private static Page<Customer> page(CustomerListResult r) {
++        return new Page<>(r.getCustomers(), r.getCurrentPage(), r.getTotalPages());
++    }
++
++    private static Page<Order> page(OrderListResult r) {
++        return new Page<>(r.getOrders(), r.getCurrentPage(), r.getTotalPages());
++    }
++
++    private IOInterface() { }
++
++    public static IOInterface getInstance() {
++        return INSTANCE;
++    }
++
++    /**
++     * Prints the prompt and reads one line. Arguments are separated by whitespace; extra
++     * arguments are ignored and missing ones are returned as empty strings.
++     */
++    public String[] getUserInput(String message, int numOfArgs) {
++        System.out.print(message);
++        if (!scanner.hasNextLine()) {
++            throw new InputClosedException();
++        }
++        String[] parts = scanner.nextLine().trim().split("\\s+");
++        String[] result = new String[numOfArgs];
++        for (int i = 0; i < numOfArgs; i++) {
++            result[i] = i < parts.length ? parts[i] : "";
++        }
++        return result;
++    }
++
++    // ------------------------------------------------------------------ menus
++
++    public void mainMenu() {
++        while (true) {
++            printMessage("\n===== MAIN MENU =====\n(1) Login\n(2) Register\n(3) Quit");
++            String choice = getUserInput("Enter your choice (1-3): ", 1)[0];
++            switch (choice) {
++                case "1":
++                    safely("Login", this::loginFlow);
++                    break;
++                case "2":
++                    safely("Register", () -> registerFlow("Register"));
++                    break;
++                case "3":
++                    printMessage("Goodbye!");
++                    return;
++                default:
++                    printErrorMessage("Main menu", "Invalid choice '" + choice + "'. Please enter 1, 2 or 3.");
++            }
++        }
++    }
++
++    public void adminMenu() {
++        while (true) {
++            printMessage("\n===== ADMIN MENU (" + currentUser.getUserName() + ") =====\n"
++                    + "(1) Show products\n(2) Add customers\n(3) Show customers\n(4) Show orders\n"
++                    + "(5) Generate test data\n(6) Generate all statistical figures\n"
++                    + "(7) Delete all data\n(8) Logout");
++            String choice = getUserInput("Enter your choice (1-8): ", 1)[0];
++            switch (choice) {
++                case "1":
++                    safely("Show products", () -> browse("admin", "Product",
++                            p -> page(productOps.getProductList(p)), id -> productOps.deleteProduct(id)));
++                    break;
++                case "2":
++                    safely("Add customers", () -> registerFlow("Add customers"));
++                    break;
++                case "3":
++                    safely("Show customers", () -> browse("admin", "Customer",
++                            p -> page(customerOps.getCustomerList(p)), id -> customerOps.deleteCustomer(id)));
++                    break;
++                case "4":
++                    safely("Show orders", () -> browse("admin", "Order",
++                            p -> page(orderOps.getOrderList(null, p)), id -> orderOps.deleteOrder(id)));
++                    break;
++                case "5":
++                    safely("Generate test data", () -> {
++                        orderOps.generateTestOrderData();
++                        printMessage("Test data generated: 10 test customers (password Test12345) with 50-200 orders each.");
++                    });
++                    break;
++                case "6":
++                    generateAllFigures();
++                    break;
++                case "7":
++                    safely("Delete all data", this::deleteAllDataFlow);
++                    break;
++                case "8":
++                    logout();
++                    return;
++                default:
++                    printErrorMessage("Admin menu", "Invalid choice '" + choice + "'. Please enter a number from 1 to 8.");
++            }
++        }
++    }
++
++    public void customerMenu() {
++        while (true) {
++            printMessage("\n===== CUSTOMER MENU (" + currentUser.getUserName() + ") =====\n"
++                    + "(1) Show profile\n(2) Update profile\n(3) Show products (\"3\" or \"3 keyword\")\n"
++                    + "(4) Show history orders\n(5) Generate all consumption figures\n(6) Logout");
++            String[] in = getUserInput("Enter your choice (1-6): ", 2);
++            String choice = in[0];
++            String keyword = in[1];
++            switch (choice) {
++                case "1":
++                    printObject(currentUser);
++                    break;
++                case "2":
++                    safely("Update profile", this::updateProfileFlow);
++                    break;
++                case "3":
++                    safely("Show products", () -> showProductsFlow(keyword));
++                    break;
++                case "4":
++                    safely("Show history orders", () -> browse("customer", "Order",
++                            p -> page(orderOps.getOrderList(currentUser.getUserId(), p)), null));
++                    break;
++                case "5":
++                    safely("Consumption figure", () -> {
++                        orderOps.generateSingleCustomerConsumptionFigure(currentUser.getUserId());
++                        printMessage("Consumption figure saved to data/figure.");
++                    });
++                    break;
++                case "6":
++                    logout();
++                    return;
++                default:
++                    printErrorMessage("Customer menu", "Invalid choice '" + choice + "'. Please enter a number from 1 to 6.");
++            }
++        }
++    }
++
++    // ------------------------------------------------------------------ flows
++
++    private void loginFlow() {
++        String[] in = getUserInput("Enter username and password separated by a space: ", 2);
++        if (in[0].isEmpty() || in[1].isEmpty()) {
++            printErrorMessage("Login", "Both a username and a password are required, e.g. alex_nguyen Pass123");
++            return;
++        }
++        User user = userOps.login(in[0], in[1]);
++        if (user == null) {
++            printErrorMessage("Login", "Wrong username or password.");
++            return;
++        }
++        currentUser = user;
++        printMessage("Login successful. Welcome, " + user.getUserName() + "!");
++        if ("admin".equals(user.getUserRole())) {
++            adminMenu();
++        } else {
++            customerMenu();
++        }
++    }
++
++    /** Shared by customer self-registration and "Add customers" of the admin. */
++    private void registerFlow(String source) {
++        String[] in = getUserInput("Enter username password email mobile separated by spaces: ", 4);
++        String name = in[0];
++        String password = in[1];
++        String email = in[2];
++        String mobile = in[3];
++        if (name.isEmpty() || password.isEmpty() || email.isEmpty() || mobile.isEmpty()) {
++            printErrorMessage(source, "All 4 values are required, e.g. john_smith Abc12345 john@mail.com 0412345678");
++        } else if (!userOps.validateUsername(name)) {
++            printErrorMessage(source, "Username must have at least 5 characters and contain only letters or underscores.");
++        } else if (!userOps.validatePassword(password)) {
++            printErrorMessage(source, "Password must have at least 5 characters, including a letter and a number.");
++        } else if (!customerOps.validateEmail(email)) {
++            printErrorMessage(source, "Email must look like name@domain.com.");
++        } else if (!customerOps.validateMobile(mobile)) {
++            printErrorMessage(source, "Mobile must be 10 digits and start with 04 or 03.");
++        } else if (userOps.checkUsernameExist(name)) {
++            printErrorMessage(source, "Username '" + name + "' already exists.");
++        } else if (customerOps.registerCustomer(name, password, email, mobile)) {
++            printMessage("Customer '" + name + "' registered successfully.");
++        } else {
++            printErrorMessage(source, "Registration failed.");
++        }
++    }
++
++    private void updateProfileFlow() {
++        String[] in = getUserInput("Enter attribute and new value (attribute: username, password, email or mobile): ", 2);
++        String attribute = in[0].toLowerCase();
++        if (!List.of("username", "password", "email", "mobile").contains(attribute)) {
++            printErrorMessage("Update profile", "Unknown attribute '" + in[0] + "'. Use username, password, email or mobile.");
++        } else if (in[1].isEmpty()) {
++            printErrorMessage("Update profile", "A new value is required, e.g. email new@mail.com");
++        } else if (customerOps.updateProfile("user_" + (attribute.equals("username") ? "name" : attribute), in[1], (Customer) currentUser)) {
++            printMessage("Profile updated.");
++            printObject(currentUser);
++        } else {
++            printErrorMessage("Update profile", "Invalid value for " + attribute + ": "
++                    + updateRule(attribute));
++        }
++    }
++
++    private String updateRule(String attribute) {
++        switch (attribute) {
++            case "username":
++                return "at least 5 letters/underscores and not used by anyone else.";
++            case "password":
++                return "at least 5 characters with a letter and a number.";
++            case "email":
++                return "must look like name@domain.com.";
++            default:
++                return "10 digits starting with 04 or 03.";
++        }
++    }
++
++    private void showProductsFlow(String keyword) {
++        if (keyword.isEmpty()) {
++            browse("customer", "Product", p -> page(productOps.getProductList(p)), null);
++            return;
++        }
++        List<Product> matches = productOps.getProductListByKeyword(keyword);
++        if (matches.isEmpty()) {
++            printMessage("No product name contains '" + keyword + "'.");
++        } else {
++            browse("customer", "Product", p -> page(productOps.pageOf(matches, p)), null);
++        }
++    }
++
++    private void generateAllFigures() {
++        safely("Category figure", () -> productOps.generateCategoryFigure());
++        safely("Discount figure", () -> productOps.generateDiscountFigure());
++        safely("Likes-count figure", () -> productOps.generateLikesCountFigure());
++        safely("Discount/likes figure", () -> productOps.generateDiscountLikesCountFigure());
++        safely("All-customers consumption figure", () -> orderOps.generateAllCustomersConsumptionFigure());
++        safely("Top-10 best sellers figure", () -> orderOps.generateAllTop10BestSellersFigure());
++        printMessage("Finished. Figures that were generated are saved in data/figure.");
++    }
++
++    private void deleteAllDataFlow() {
++        String answer = getUserInput("This deletes ALL customers, products and orders (admins are kept). Type 'yes' to confirm: ", 1)[0];
++        if (!answer.equalsIgnoreCase("yes")) {
++            printMessage("Cancelled. Nothing was deleted.");
++            return;
++        }
++        orderOps.deleteAllOrders();
++        productOps.deleteAllProducts();
++        customerOps.deleteAllCustomers();
++        printMessage("All customers, products and orders were deleted.");
++    }
++
++    private void logout() {
++        printMessage("Logged out. Goodbye, " + currentUser.getUserName() + ".");
++        currentUser = null;
++    }
++
++    /**
++     * Shows a list page by page. Commands: n (next), p (previous), a page number,
++     * d id (delete, only when a deleter is given) and q (back to the menu).
++     */
++    private <T> void browse(String role, String listType,
++                            IntFunction<Page<T>> loader, Predicate<String> deleter) {
++        int page = 1;
++        while (true) {
++            Page<T> result = loader.apply(page);
++            page = result.page;
++            showList(role, listType, result.items, page, result.total);
++            String prompt = "Command: n = next, p = previous, <number> = go to page, "
++                    + (deleter != null ? "d <id> = delete, " : "") + "q = back: ";
++            String[] in = getUserInput(prompt, 2);
++            String cmd = in[0].toLowerCase();
++            if (cmd.equals("q")) {
++                return;
++            } else if (cmd.equals("n")) {
++                if (page >= result.total) {
++                    printErrorMessage(listType + " list", "You are already on the last page.");
++                } else {
++                    page++;
++                }
++            } else if (cmd.equals("p")) {
++                if (page <= 1) {
++                    printErrorMessage(listType + " list", "You are already on the first page.");
++                } else {
++                    page--;
++                }
++            } else if (cmd.equals("d") && deleter != null) {
++                if (in[1].isEmpty()) {
++                    printErrorMessage(listType + " list", "Please give an id, e.g. d p001");
++                } else if (deleter.test(in[1])) {
++                    printMessage(listType + " " + in[1] + " deleted.");
++                } else {
++                    printErrorMessage(listType + " list", "No " + listType.toLowerCase() + " with id '" + in[1] + "'.");
++                }
++            } else if (cmd.matches("\\d{1,6}")) {
++                int target = Integer.parseInt(cmd);
++                if (target < 1 || target > result.total) {
++                    printErrorMessage(listType + " list", "Page must be between 1 and " + result.total + ".");
++                } else {
++                    page = target;
++                }
++            } else {
++                printErrorMessage(listType + " list", "Unknown command '" + in[0] + "'.");
++            }
++        }
++    }
++
++    /** Runs one menu action; any failure becomes an error message instead of a crash. */
++    private void safely(String source, Runnable action) {
++        try {
++            action.run();
++        } catch (InputClosedException e) {
++            throw e;
++        } catch (RuntimeException e) {
++            printErrorMessage(source, e.getMessage() != null ? e.getMessage() : e.toString());
++        }
++    }
++
++    // ------------------------------------------------------------------ output
++
++    public void showList(String userRole, String listType, List<?> objectList,
++                         int pageNumber, int totalPages) {
++        boolean admin = "admin".equals(userRole);
++        System.out.println("--- " + listType + " list - page " + pageNumber + " of " + totalPages + " ---");
++        if (objectList.isEmpty()) {
++            System.out.println("(no records)");
++        }
++        int row = (pageNumber - 1) * PAGE_SIZE;
++        for (Object o : objectList) {
++            row++;
++            String line;
++            if (o instanceof Product) {
++                Product p = (Product) o;
++                line = admin
++                        ? String.format("%s | %s | %s | %s | price %.2f (was %.2f) | -%.2f%% | %d likes",
++                                p.getProId(), p.getProModel(), p.getProCategory(), p.getProName(),
++                                p.getProCurrentPrice(), p.getProRawPrice(), p.getProDiscount(), p.getProLikesCount())
++                        : String.format("%s | %s | %s | price %.2f | %d likes",
++                                p.getProId(), p.getProName(), p.getProCategory(),
++                                p.getProCurrentPrice(), p.getProLikesCount());
++            } else if (o instanceof Customer) {
++                Customer c = (Customer) o;
++                line = String.format("%s | %s | %s | %s | registered %s", c.getUserId(), c.getUserName(),
++                        c.getUserEmail(), c.getUserMobile(), c.getUserRegisterTime());
++            } else if (o instanceof Order) {
++                Order ord = (Order) o;
++                line = admin
++                        ? String.format("%s | customer %s | product %s | %s", ord.getOrderId(), ord.getUserId(),
++                                ord.getProId(), ord.getOrderTime())
++                        : String.format("%s | product %s | %s", ord.getOrderId(), ord.getProId(), ord.getOrderTime());
++            } else {
++                line = String.valueOf(o);
++            }
++            System.out.println(String.format("%3d. ", row) + line);
++        }
++    }
++
++    public void printErrorMessage(String errorSource, String errorMessage) {
++        System.out.println("[ERROR] " + errorSource + ": " + errorMessage);
++    }
++
++    public void printMessage(String message) {
++        System.out.println(message);
++    }
++
++    public void printObject(Object targetObject) {
++        System.out.println(targetObject);
++    }
++}
+diff --git a/Main.java b/Main.java
+index 9d137c0..56d292c 100644
+--- a/Main.java
++++ b/Main.java
+@@ -1,9 +1,16 @@
++/** Entry point: prepares the data and starts the login menu. */
+ public class Main {
+     public static void main(String[] args) {
+-        // Đúng yêu cầu: Gọi khi hệ thống khởi động để đảm bảo luôn có admin
+-        AdminOperation.getInstance().registerAdmin();
+-
+-        System.out.println("Hệ thống đã khởi động thành công!");
+-        // Tiếp tục hiển thị Menu hoặc các chức năng tiếp theo...
++        IOInterface io = IOInterface.getInstance();
++        try {
++            AdminOperation.getInstance().registerAdmin();
++            ProductOperation.getInstance().extractProductsFromFiles();
++            io.printMessage("Welcome to the Clothing Shop. Run this program from the project folder (the one that contains data/).");
++            io.mainMenu();
++        } catch (IOInterface.InputClosedException e) {
++            io.printMessage("\nInput closed. Goodbye!");
++        } catch (RuntimeException e) {
++            io.printErrorMessage("Main", "Unexpected problem: " + e.getMessage());
++        }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/OrderOperation.java b/OrderOperation.java
+new file mode 100644
+index 0000000..d2548f6
+--- /dev/null
++++ b/OrderOperation.java
+@@ -0,0 +1,144 @@
++import java.time.LocalDateTime;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.Random;
++
++/** Operations related to orders (singleton). */
++public class OrderOperation {
++    private static final OrderOperation INSTANCE = new OrderOperation();
++    private static final String[] TEST_NAMES = {"alice", "brian", "chloe", "david", "emma",
++        "frank", "grace", "henry", "irene", "jack"};
++
++    private final Random random = new Random();
++
++    private OrderOperation() { }
++
++    public static OrderOperation getInstance() {
++        return INSTANCE;
++    }
++
++    private List<Order> loadOrders() {
++        List<Order> orders = new ArrayList<>();
++        for (String line : DataStore.readLines(DataStore.ORDERS)) {
++            Map<String, String> f = DataStore.parse(line);
++            if (f.containsKey("order_id")) {
++                orders.add(new Order(f.get("order_id"), f.get("user_id"),
++                        f.get("pro_id"), f.get("order_time")));
++            }
++        }
++        return orders;
++    }
++
++    private void saveOrders(List<Order> orders) {
++        List<String> lines = new ArrayList<>();
++        for (Order o : orders) {
++            lines.add(o.toString());
++        }
++        DataStore.writeLines(DataStore.ORDERS, lines);
++    }
++
++    public String generateUniqueOrderId() {
++        List<String> used = new ArrayList<>();
++        for (Order o : loadOrders()) {
++            used.add(o.getOrderId());
++        }
++        String id;
++        do {
++            id = String.format("o_%05d", random.nextInt(100000));
++        } while (used.contains(id));
++        return id;
++    }
++
++    /** Creates an order for an existing customer and product. A null time means "now". */
++    public boolean createAnOrder(String customerId, String productId, String createTime) {
++        boolean customerExists = false;
++        for (User u : UserOperation.getInstance().loadAllUsers()) {
++            if (u instanceof Customer && u.getUserId().equals(customerId)) {
++                customerExists = true;
++                break;
++            }
++        }
++        if (!customerExists || ProductOperation.getInstance().getProductById(productId) == null) {
++            return false;
++        }
++        List<Order> orders = loadOrders();
++        orders.add(new Order(generateUniqueOrderId(), customerId, productId,
++                createTime == null ? DataStore.now() : createTime));
++        saveOrders(orders);
++        return true;
++    }
++
++    public boolean deleteOrder(String orderId) {
++        List<Order> orders = loadOrders();
++        boolean removed = orders.removeIf(o -> o.getOrderId().equals(orderId));
++        if (removed) {
++            saveOrders(orders);
++        }
++        return removed;
++    }
++
++    /** Orders of one customer; a null or empty customerId returns the orders of everyone. */
++    public OrderListResult getOrderList(String customerId, int pageNumber) {
++        List<Order> result = new ArrayList<>();
++        for (Order o : loadOrders()) {
++            if (customerId == null || customerId.isEmpty() || o.getUserId().equals(customerId)) {
++                result.add(o);
++            }
++        }
++        int total = Math.max(1, (result.size() + 9) / 10);
++        int page = Math.min(Math.max(1, pageNumber), total);
++        int from = Math.min(result.size(), (page - 1) * 10);
++        return new OrderListResult(new ArrayList<>(result.subList(from, Math.min(result.size(), from + 10))), page, total);
++    }
++
++    /** Creates 10 test customers and 50-200 orders for each, spread over the 12 months. */
++    public void generateTestOrderData() {
++        List<Product> products = new ArrayList<>();
++        ProductListResult first = ProductOperation.getInstance().getProductList(1);
++        for (int p = 1; p <= first.getTotalPages(); p++) {
++            products.addAll(ProductOperation.getInstance().getProductList(p).getProducts());
++        }
++        if (products.isEmpty()) {
++            throw new IllegalStateException("There are no products to order");
++        }
++        CustomerOperation customers = CustomerOperation.getInstance();
++        UserOperation users = UserOperation.getInstance();
++        for (String name : TEST_NAMES) {
++            String userName = "test_" + name;
++            customers.registerCustomer(userName, "Test12345", name + "@example.com",
++                    String.format("04%08d", random.nextInt(100000000)));
++            String customerId = null;
++            for (User u : users.loadAllUsers()) {
++                if (u.getUserName().equals(userName)) {
++                    customerId = u.getUserId();
++                }
++            }
++            int count = 50 + random.nextInt(151);
++            for (int i = 0; i < count; i++) {
++                LocalDateTime time = LocalDateTime.of(2025, 1 + random.nextInt(12),
++                        1 + random.nextInt(28), random.nextInt(24), random.nextInt(60), random.nextInt(60));
++                createAnOrder(customerId, products.get(random.nextInt(products.size())).getProId(),
++                        DataStore.format(time));
++            }
++        }
++    }
++
++    // TODO (Person 2): the figure methods below are placeholders until the charts exist.
++
++    public void generateSingleCustomerConsumptionFigure(String customerId) {
++        throw new UnsupportedOperationException("Customer consumption figure is not implemented yet");
++    }
++
++    public void generateAllCustomersConsumptionFigure() {
++        throw new UnsupportedOperationException("All-customers consumption figure is not implemented yet");
++    }
++
++    public void generateAllTop10BestSellersFigure() {
++        throw new UnsupportedOperationException("Top-10 best sellers figure is not implemented yet");
++    }
++
++    public void deleteAllOrders() {
++        saveOrders(new ArrayList<>());
++    }
++}
+diff --git a/ProductOperation.java b/ProductOperation.java
+new file mode 100644
+index 0000000..f443e9c
+--- /dev/null
++++ b/ProductOperation.java
+@@ -0,0 +1,126 @@
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++/** Operations related to products (singleton). */
++public class ProductOperation {
++    private static final ProductOperation INSTANCE = new ProductOperation();
++    /** Raw product data delivered with the lab. */
++    private static final Path SOURCE = Paths.get("product.txt");
++
++    private ProductOperation() { }
++
++    public static ProductOperation getInstance() {
++        return INSTANCE;
++    }
++
++    private List<Product> loadProducts() {
++        List<Product> products = new ArrayList<>();
++        for (String line : DataStore.readLines(DataStore.PRODUCTS)) {
++            Map<String, String> f = DataStore.parse(line);
++            if (f.containsKey("pro_id")) {
++                products.add(new Product(f.get("pro_id"), f.get("pro_model"), f.get("pro_category"),
++                        f.get("pro_name"), Double.parseDouble(f.get("pro_current_price")),
++                        Double.parseDouble(f.get("pro_raw_price")),
++                        Double.parseDouble(f.get("pro_discount")),
++                        Integer.parseInt(f.get("pro_likes_count"))));
++            }
++        }
++        return products;
++    }
++
++    private void saveProducts(List<Product> products) {
++        List<String> lines = new ArrayList<>();
++        for (Product p : products) {
++            lines.add(p.toString());
++        }
++        DataStore.writeLines(DataStore.PRODUCTS, lines);
++    }
++
++    /** Loads product.txt into data/products.txt. Does nothing if products are already stored. */
++    public void extractProductsFromFiles() {
++        if (!DataStore.readLines(DataStore.PRODUCTS).isEmpty()) {
++            return;
++        }
++        List<Product> products = new ArrayList<>();
++        for (String line : DataStore.readLines(SOURCE)) {
++            Map<String, String> f = DataStore.parse(line);
++            try {
++                products.add(new Product(f.get("pro_id"), f.get("pro_model"), f.get("pro_category"),
++                        f.get("pro_name"), Double.parseDouble(f.get("pro_current_price")),
++                        Double.parseDouble(f.get("pro_raw_price")),
++                        Double.parseDouble(f.get("pro_discount")),
++                        Integer.parseInt(f.get("pro_likes_count"))));
++            } catch (NumberFormatException | NullPointerException e) {
++                // skip a malformed line
++            }
++        }
++        saveProducts(products);
++    }
++
++    /** Cuts one page (10 items) out of a product list; an out-of-range page is clamped. */
++    public ProductListResult pageOf(List<Product> all, int pageNumber) {
++        int total = Math.max(1, (all.size() + 9) / 10);
++        int page = Math.min(Math.max(1, pageNumber), total);
++        int from = Math.min(all.size(), (page - 1) * 10);
++        return new ProductListResult(new ArrayList<>(all.subList(from, Math.min(all.size(), from + 10))), page, total);
++    }
++
++    public ProductListResult getProductList(int pageNumber) {
++        return pageOf(loadProducts(), pageNumber);
++    }
++
++    public boolean deleteProduct(String productId) {
++        List<Product> products = loadProducts();
++        boolean removed = products.removeIf(p -> p.getProId().equals(productId));
++        if (removed) {
++            saveProducts(products);
++        }
++        return removed;
++    }
++
++    public List<Product> getProductListByKeyword(String keyword) {
++        String key = keyword.toLowerCase(Locale.ROOT);
++        List<Product> result = new ArrayList<>();
++        for (Product p : loadProducts()) {
++            if (p.getProName().toLowerCase(Locale.ROOT).contains(key)) {
++                result.add(p);
++            }
++        }
++        return result;
++    }
++
++    public Product getProductById(String productId) {
++        for (Product p : loadProducts()) {
++            if (p.getProId().equals(productId)) {
++                return p;
++            }
++        }
++        return null;
++    }
++
++    // TODO (Person 2): the four figure methods below are placeholders until the charts exist.
++
++    public void generateCategoryFigure() {
++        throw new UnsupportedOperationException("Category figure is not implemented yet");
++    }
++
++    public void generateDiscountFigure() {
++        throw new UnsupportedOperationException("Discount figure is not implemented yet");
++    }
++
++    public void generateLikesCountFigure() {
++        throw new UnsupportedOperationException("Likes-count figure is not implemented yet");
++    }
++
++    public void generateDiscountLikesCountFigure() {
++        throw new UnsupportedOperationException("Discount/likes figure is not implemented yet");
++    }
++
++    public void deleteAllProducts() {
++        saveProducts(new ArrayList<>());
++    }
++}
+diff --git a/orders.txt b/data/orders.txt
+similarity index 100%
+rename from orders.txt
+rename to data/orders.txt
+diff --git a/products.txt b/data/products.txt
+similarity index 100%
+rename from products.txt
+rename to data/products.txt
+diff --git a/users.txt b/data/users.txt
+similarity index 100%
+rename from users.txt
+rename to data/users.txt
+diff --git a/userManual_MASTIU24011.pdf b/userManual_MASTIU24011.pdf
+new file mode 100644
+index 0000000..27d7ea8
+--- /dev/null
++++ b/userManual_MASTIU24011.pdf
+@@ -0,0 +1,105 @@
++%PDF-1.4
++%���� ReportLab Generated PDF document (opensource)
++1 0 obj
++<<
++/F1 2 0 R /F2 3 0 R /F3 4 0 R /F4 5 0 R
++>>
++endobj
++2 0 obj
++<<
++/BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font
++>>
++endobj
++3 0 obj
++<<
++/BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding /Name /F2 /Subtype /Type1 /Type /Font
++>>
++endobj
++4 0 obj
++<<
++/BaseFont /Courier /Encoding /WinAnsiEncoding /Name /F3 /Subtype /Type1 /Type /Font
++>>
++endobj
++5 0 obj
++<<
++/BaseFont /Helvetica-Oblique /Encoding /WinAnsiEncoding /Name /F4 /Subtype /Type1 /Type /Font
++>>
++endobj
++6 0 obj
++<<
++/Contents 11 0 R /MediaBox [ 0 0 595.2756 841.8898 ] /Parent 10 0 R /Resources <<
++/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
++>> /Rotate 0 /Trans <<
++
++>> 
++  /Type /Page
++>>
++endobj
++7 0 obj
++<<
++/Contents 12 0 R /MediaBox [ 0 0 595.2756 841.8898 ] /Parent 10 0 R /Resources <<
++/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
++>> /Rotate 0 /Trans <<
++
++>> 
++  /Type /Page
++>>
++endobj
++8 0 obj
++<<
++/PageMode /UseNone /Pages 10 0 R /Type /Catalog
++>>
++endobj
++9 0 obj
++<<
++/Author (\(anonymous\)) /CreationDate (D:20261127050140+00'00') /Creator (\(unspecified\)) /Keywords () /ModDate (D:20261127050140+00'00') /Producer (ReportLab PDF Library - \(opensource\)) 
++  /Subject (\(unspecified\)) /Title (User Manual - Clothing Shop \(Lab 07\)) /Trapped /False
++>>
++endobj
++10 0 obj
++<<
++/Count 2 /Kids [ 6 0 R 7 0 R ] /Type /Pages
++>>
++endobj
++11 0 obj
++<<
++/Filter [ /ASCII85Decode /FlateDecode ] /Length 3299
++>>
++stream
++Gb!#^lZ:ji&c]#K@R$Z`ZU^_r^5d;I3`-MOF[qI/8T*7])@qj]mV)+rRLbslIsi+U_2"&31ZQ^/*_Rg\ln3Gt]>%X5J<#,9r98,#I_:4JY6baBDXN$WRKYX:nET/sb6b.[g.P.!9ZM\FP%`uU-b'YAFZGtp:QPXWM:upT7=k`*V''FgJt2.@Q>>Fu*Gtp\I*>\"DeWJ'#gVD,M!(6]?GlGj-ZH]-UasfY\'LY^c"FP3%d2Zu.,"q(gF&S0B^UOuAgnc%:UB/;%Is<.(>!gDYW.Cs5JMl\(Y:Ta4rT_^L_=0MX5Q`mF_[b;>';2bU;:tIdi@ofK-]REP]!Dp3M,'df3q$_9r_Q;WjPVK(G+Dh/-ZGA9=J>g"pe_Xs"j7f\DpG:f"#(BQdnI;TfMm1c=n,.+@R!6WCS\Je:1?/XSFGu`kgW`JEHKCmd2e>DAjN\b%Ql.!kU;5=f.GSijII9<1kII>5jm2O??IST<(9n6/h#*MqTpN=i]!!L_Yddd6)eaOE4B$QrRnMNj.WNn^tUh:Y?aa[kuE6n=HMaf9aj<Lut#kA:gkIrhN2:qFi!0&*Eu_+pVP@kF-Xl`/s"umO*&Q/_[KT@%V\^)0.T-04!sMf6#=c/tT+LbO:BW^\\u-8HnJpVB+sk#%%In)+5YI&9^TBQ=]P87RtF=_B)g:cMBf$Jn6pH2)f*.YlkerH@scId-8Ku/>56h@&q,Ea#p15=euU6lt%@(L?k5)/GL9p@?u`]<Uog/JY@[-^pZhK5D.c=oJ_;d:KbP5+U8b]$S5"48q2D@b],M[QZNbCfF.Hdc]Ad2ZJ%L-qnEgq&%qDhYHG%b?2Y!bX[d_B<#&[p+[NQq]3$OZ*8lcn)32]?cm3$V7B+jOGR`NKOGVV2?6jQ#_!YkJiLYX<iti*gQTIXI4s!>$Z1&7?*!2/+a#jV#(hS'<:7X"OP_dcg(Ykj7Ws6N<&JP_8U>R/:H,QD]4a/XhR4@,Y%J(CtNj:F;Q-r_G&9X7+9Zf7E"AqLIAP3<RFn!]i1f#Kj6h%R%GSUm#`OKgMK&rDh@Gik#-T68Wgcb*s/i0_<8pZSK*H:AMbo.c5PZc6GYlT[m\_/JSZ,*P%W'ps?o1[j^LWAUaKCfTnZ%QQ3B(2C(fabp&$6$f$!F)28U#YHkqY='Gf?,i'T&=?c-.S/XMfob.-$`sei\Uu)<@;oZS"kkGY_=XBLL$9c8l%+',RR[NT6$,bjY<!p\VPNm./eq_8T/R"TQZ4U2>5LI+rHSZlO5OT;\Tu\JV$$_5EGL^*gUnT2PI8,eDg5[\%fMr#NOd8hL@2\qsV6<0f:[u=i2nSqj+(Bei(Oh'6DOSnK&ATf^f0*p_lLm_f0V-a:M[3R(8.[g(+#!b^E(k.DlHPr!fNk1LSoTe'Q6-O0S$mmXN9,T2.;U$=?SX?i>"sA\h-\Z>C9"n0rs)3M<k=l^cXR1Tr[2T8[9g#Ok:o(f#DXT?72T-k.QfWW1T2#c7s.:,,p:<5Tf4&rbpHQT>##hU!ON.PpM[,3%qR@Dq49>J&!ma+?Te&.IDJaR(dn'G@d#&:G(l%UIQ%f,ol(*s.*Fl_3niTCn$>8(4%g06@'0[p)6G_]&8+f63/8>l)2AkV/9e%*R')d>b\1Y#m%?fF(*MbRY<^qD;t1C/8A^kN/\*$<O2u;=5[-;NuHoU.C8B<M1-7,X.1eTD9i5P\ij4)@98:e8!<'S3Nu$c-m<lQA:`8<LddmS&FOt%F[@6=gac?Y`gjH!"sraaOLd0r%?"U-Ro[13qQ8IOlO/)eDsf)]:_kP(Pk+`?]#D9kV,PN^m^TLN+k4)NP:^23U$dg2t-o0p;<2NOlg.6Tj)Qe=h<(BEg55-LngIuEh1d,*DoU5pcd87G=<55HOPD9kcLZmT$^ZuW>01^gYgD?,iOQ&g)R_ndrmm;Z?\:g>4j[_IUBL6=<(j]Y!.`n#-$X&)o7*5<r0I@3p(^CIXpBC<jo;<0s.d-Ro8'n)L]8O2_ddl0G"LDoNC!/R#Ci02K.P-nTYc=CF8aB^G[7=KDiFeqq3"VB05d:fqDt8bRna"RFp&?D-#d6lfs6p#/bOU1PkSt6&cC!7al)`A,c\lkgoB7c_:PY.@&FN>!spB)_SG4<:tW^,,jME^!%4lPi&h+!jm](`+r"("mJidIgja;@a/r_Iu*GO*"*2"nI1K&-@]$SF@r!rCaSi,R(#KX&;suM@QOOilI_(a2p[u4X-i1qe@K\VRC-oB&YiJ=#])G%ReW8dZ89EY#]q8VMl/W#TlY[OeuRP\jc2SA/%u&k"?Ki93qB#6<L4'$R*B&,*tVfPM;LU)eP/PH7j<m.Z+'o*H-/V*dW-B1;b1i\E6d5c7DIgHf=]4$MfRQ-c3WnX(YdJ2enfY\1GL(Zq#QpRr4Et*B&+&h0]lNOM_Ok"+qR8*6>K)ug<V1-SqgU=^o5^/S4R"rndbcYMAAC&bbsj%pj=BH5mtJc##B74;hM^qRk:`SEINrSk8mp*,pQml0ccbT^s87L_Qh+h;Y!NPR(\)j*ThT'j:t6e2GSBf_uP2gp*up5<ZK./?+3<=r`8I"e2Z"i[A;6OV6F6.a-8e%S-MIqKg*bB8]L?]'V1VNgFQf]2&mF%oK82,Wkq/kBU,7d:;H"8%d=[Z1_R:Iqsk*Y:FK/A)olYEcQc5\#V:+h))E$JUYpEH4]KusFmb0r85no9Y:*WeZaNL-Hp"QNW@&/i/hKBmZ#4mo+4ZJ-.:(`+FE'@kS;+`-.:"KOI^.p4/g?2op!Ce9h]5eYK>e=?k'lf/C2d%Zgnl%M`&,7*l\MNppbe@0br)p,;g-,5JtTioW<Z,)iaB]&,NX\(X^8Su,JUIMM=2$!B,JM(NA<,+g&p@4@DL/CG[N@fi%A7N.;RC8iq/i\U6]i*,U-C'ARD&GPO3[#(])V:s6E>CWGXj7i)j3qF32U;^%u2(IT"\\hIGUc5uFsAQ:]]Q-FZJ@:mu)op9H>?lD`I,$0*:)FJIISX98SRMG[j=1\nUu*:Oq2:-<.Z];o$jT6p!;j23Q&oMs:'R%?F2?@C>?*^X1D6`\Gfc=n_D.J`A;Sn.pJ]&%MG&<nQ>dYXLDZhhl(_A2b4<WBh9Ni#\R04'IA<.C44CP46Uh'p)SWo*k1Doj5$PDD@A<\e<CPi%DD.^ZNkq2V.CLpWFe'S2>8I4SPeIX.7;o^VRPFhdKN;o2hO+$bNN-h0=fo\5!;UDn(u&',?uUZZl,$d][/8Psr0,eo&5g1OQ:$eje<CaVXJ<5TG1p?LTU?))noIJEkt)8&E\^^?ZcMI(V;UfTd&DT^r!Ip6^!;Z~>endstream
++endobj
++12 0 obj
++<<
++/Filter [ /ASCII85Decode /FlateDecode ] /Length 2842
++>>
++stream
++Gau0EqfCN3&cQ'c`RZgc;5ji]abSY^,0>!TXlCfb;pD]9GY[0oKE^9^4@IY^5<dsFh?57LE%?o9&pLgs\$rjDI7o37r#4k8)\?<!kiH$$%$P9r12P44ffOL94*ikAnsPN3l)$<nBk6Ou2:`5<_lu$:iFbj<<&^[!"0[_F[1/#]N^C;%Z,iM?RV>MJ)B')SS<i%Qkt3Ad'RFnuf5,.A_&,>a<*s."k*m8)"\Qj(Rj]_?PVT`_6,:@V$-bZ]loQZh2uH^>%Ger\-GANuXB7eq64:V>Jg/pi#Do*a]B0guccKMDfTbXm;JOU7Q.V1f`eatG'Hc1;Tr:V5-FBYHY_E?`m#Ea?pYpkEZI8K)PfB&.X^]C[60UnQpbDC!;W<3BgueuKPXtN_JmM;F056E\0F_oFKJsF[i5]'laL.ocBCn8;4*-pJ(=2PTU#hcV`dC!Pf]b;fgh%PqQkId#?.472k0Qmdj:P$E_%=OE9@uP.:$`@^):h*O>t1@+mDA$Y=W)$4+10fMB7+7(kOQ(=1ej`&MrP7oeopfs.h0t5S^t[R$#R=c7?0PgFkDAj/:sEh)0"`@:8K1S^s%d+/C0*pPSK!.=iKsI:#0o_3fVOof4g2DduY`\o^:.`*tDamnnmP5\$qC9,'=QahipLL?*Pf7aU:0s)H$&\Z``D"NIG2s#^NkM>S`&<U"_m9?^r=,<o3i%S*TBIYQ'N]KI'qu0eRCCXH6Hhr'P_IM$J5mC&!q=D6'#La7NQk6KR`MKth3mF8's-+4F-'ZQ`Y#;8<f?KGr*G'kt4'S"G$PmSS&2PX5508)*S9STZ"1I)$Ku%Ze0'8Agn:j+M:4-a,4HS#j9lNjp1Se+#,kYer)9?F%r>^<[T6]bfB"%J!A.`o>)C543P7'7)%o7(U.1QDqKgr!VZDX5]-.$5a`sn1]9*+(d/`.WQ'fTdu:LMN?9t,bq.0%Y(/2.\3V]QeOQrT>O1[cil%s5UN=;_`ZN6b3'1'cGKd)_MUslN0"DVl'b2148sfG:Igk;K>3u/l^s2f,W@"^$n<eV5Pk!q)mUe-dMpO)lj6.e-e1O@\O0-f88jHR'(k=:^8&DP`H6dn(o)gt1THLYgWelhbhA08PcIlO9[*>=4r"1FW'5`-`IQJmhPs`I1u5EP]ABbShqN'2OlqZ2E"D;BJc"m!*bDTn(2REB+Y8U*o>IDuCi>Q)\f=P(6J#SJ,*!q)m"bLY`?Nm4gQX7"P,Xd,+OdMErUYSk6EX-+db`FDH(!FL!u"&:Y@[Cp(pn&DA@e#@j+[.-)3\B/FO.E/:qW0fe<\b+Oqk3m5gJ1O$hJq%)3(q]oH'pH>%[Nb&ru3$9^g&A*V@Mn4't:g`l>L9Y6%2k^Z\`pq)<H)<RS&c>H`=^*udd4faeW2SY>]ZX0h^LnTGDgC[bB#;,Ob6TF.5)@(/NpaRF^WaPh$D>t_+Gn'q9rab"@&3rj?JL"bjUBbqGjS:`G.QaKapVSb;A61TiEgCuQ>]VQVW6,EJ6f(YEK4:56,:J5&d&kDne`!sN](Ag..UG+R#]Y#EFr$WY#Xp@'^D6;+%P&="cTB@aTO8;#saS5']ku^pONaUj:q5+7[IjcA]XXI/A!%;6_0DcYB1<(>T>a3.S\(IWQ?"\$CruU$P$Dj*g4a)N4U18&TXju\<P,ORCGZ]7eMuj]YdQh/qH]Wi+C^G:b#bD7%-6<+;*Tti_\HYjtlll%rVr?p:?b=-h(6jGqUL8hIjC,!&\o!lobr/AR'<</BZ4dhNl;K3MCY>LClf]`>:UFWQU5]``51(SH\!?=)9#TE)aD.("BG?@UG-B'u%.\]O6X7FO+m'nUH\qKQ9.1+@*0cc%(BEHO]BY2/$l.!`WU0E'QS6DXfjNe.^$VT-g6^dnb]Zls/_HnS*@GUjF1\FUnucO.SB:oI`Z`L"Kk%`Up:MZ*=WRu?^78ZX4#e;BLiTC*G;2,'5u8e[oHnq^h<iR#KpG=MT%j#o],DcH95hEs6uLig;>rJtTka6WOBgA^q!)b<s.!2OT$*2lEQ_562\Aj687(duOQN`SM#aW"3eNIufNV)bbDCRZ?qla1,[!TrAJoYi]j7b/2L+)cU3T#][/kY)#+Di6UF0Wr/`04S/:6*7Z8ii:q94FJcq)C@=N5Cd///"C+h!Vp!87+2fbX*1CSjGO\./ji=-RA_aYVF9^5h9jmJC#B)qCKUpG$SmJG0Mhi6KCp'1FgY6pDu@b)fnh^LFohO_X(9DCJmJ=+Zl:@MO?N".:4VDdCmG<mOBg8%PgoNlI8\>tKC(X6%A^DW8GJ'W3RZa33!,\(Zk-SQdiBD+,).E]]7$Y\Xi@>:?<k8)T\6k%JkSII%<;[p&Kl!u?omKf)sTB+B\a]#m[OqYF]heKRAh`=9\'3L.\4BW^SIrB\1^UAT7CY_,SlM_k0AkTt<Q_=V.\1N.q,eN4<cQnYhRknKbKa]'G"\0fm.P/eDf/Q)io?6Fg>dR-XjL!S_m=Tj&X6A7]Ns&$F>Z41'89XnTAKNh?a0uE--*0a--1B04ZceWrZ8<X2.kE87AmuE*"E:l+J]T>:^G%Bc@=^n]*eMi8V,C$\XpnK37PkVq*Q2CkL]G!'\9';eo"$YTtp\p*mSo\MU(Sh,t19;s=4<J7*-5U4ejd)/_^?j$%WF+1PlpU;a!4@#-43HnEW]*#.keYXd<OGNrqG(V2WI.pR>;L1<=4A?7*["Dos)aYsrnh$l]B[YU1K'XO#"Nt!KaY-didm_4=1h(Un3515LVT+cL]ul9S,ioa2XLlp%rDCk"D](;q23nag1YT!L(2P1rL,tG`,WDT_I(C8^?Qt^4Q(([r&SERjb>5NO\af8a)pr$:<tqS~>endstream
++endobj
++xref
++0 13
++0000000000 65535 f 
++0000000061 00000 n 
++0000000122 00000 n 
++0000000229 00000 n 
++0000000341 00000 n 
++0000000446 00000 n 
++0000000561 00000 n 
++0000000766 00000 n 
++0000000971 00000 n 
++0000001040 00000 n 
++0000001345 00000 n 
++0000001411 00000 n 
++0000004802 00000 n 
++trailer
++<<
++/ID 
++[<ea3bced696448be1777726a012459661><ea3bced696448be1777726a012459661>]
++% ReportLab generated PDF document -- digest (opensource)
++
++/Info 9 0 R
++/Root 8 0 R
++/Size 13
++>>
++startxref
++7736
++%%EOF
+-- 
+2.43.0
+
