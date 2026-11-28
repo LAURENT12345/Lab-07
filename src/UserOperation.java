@@ -110,7 +110,7 @@ public class UserOperation {
     }
 
     public boolean validatePassword(String userPassword) {
-        if (userPassword == null || userPassword.length() < 5) {
+        if (userPassword == null || userPassword.length() < 5 || userPassword.contains("\"")) {
             return false;
         }
         boolean letter = false;
